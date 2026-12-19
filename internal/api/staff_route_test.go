@@ -17,6 +17,7 @@ func TestStaffRouteAllowlistAndClinicalBoundary(t *testing.T) {
 		{"GET", base + "/clinics/10/bookings"},
 		{"GET", base + "/clinics/10/availability"},
 		{"GET", base + "/clinics/10/booking-form"},
+		{"GET", base + "/clinics/10/booking-contacts"},
 		{"POST", base + "/bookings"},
 		{"PATCH", base + "/bookings/99/status"},
 		{"POST", base + "/bookings/99/reschedule"},

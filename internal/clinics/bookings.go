@@ -109,6 +109,7 @@ func (s *Service) bookingRoutes(mux *http.ServeMux, wrap func(func(http.Response
 	}))
 	mux.HandleFunc("GET /api/doctorchart/bookings", wrap(s.listBookings))
 	mux.HandleFunc("GET /api/doctorchart/bookings/form", wrap(s.getBookingForm))
+	mux.HandleFunc("GET /api/doctorchart/bookings/contacts", wrap(s.bookingContacts))
 	mux.HandleFunc("GET /api/doctorchart/bookings/{id}", wrap(func(w http.ResponseWriter, r *http.Request, u string) error {
 		b, err := ownedBooking(r.Context(), s.pool, u, r.PathValue("id"))
 		if err != nil {

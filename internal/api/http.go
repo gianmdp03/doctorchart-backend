@@ -298,7 +298,7 @@ func StaffRoute(method, p string) bool {
 		return true
 	}
 	if method == "GET" && len(parts) == 5 && parts[2] == "clinics" && decimal(parts[3]) {
-		return parts[4] == "bookings" || parts[4] == "availability" || parts[4] == "booking-form"
+		return parts[4] == "bookings" || parts[4] == "availability" || parts[4] == "booking-form" || parts[4] == "booking-contacts"
 	}
 	if method == "POST" && len(parts) == 3 && parts[2] == "bookings" {
 		return true

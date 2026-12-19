@@ -149,6 +149,7 @@ func (s *Service) staffDelegatedRoutes(mux *http.ServeMux, wrap func(func(http.R
 	base := staffBase + "/owners/{ownerId}"
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/bookings", wrap(s.staffBookings))
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/booking-form", wrap(s.getStaffBookingForm))
+	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/booking-contacts", wrap(s.staffBookingContacts))
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/availability", wrap(func(w http.ResponseWriter, r *http.Request) error {
 		a, err := s.staffAdmission(r, "view")
 		if err != nil {
