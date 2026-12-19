@@ -142,11 +142,23 @@ func (s *Service) StaffRoutes(mux *http.ServeMux, auth StaffAuthorizer) {
 		}
 		ctx := r.Context()
 		var patientID *int64
+		var candidates []PatientPrefillCandidate
 		err = s.transaction(ctx, true, func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, `SELECT (
+			cleanDNI := strings.TrimSpace(dni)
+			if err := tx.QueryRow(ctx, `SELECT (
 				SELECT id FROM patients
 				WHERE user_id=$1 AND specialty_context_id=$2 AND national_id=$3 AND annulled_at IS NULL
-			)`, grant.OwnerID, grant.SpecialtyContextID, strings.TrimSpace(dni)).Scan(&patientID)
+			)`, grant.OwnerID, grant.SpecialtyContextID, cleanDNI).Scan(&patientID); err != nil {
+				return err
+			}
+			if patientID == nil {
+				var lookupErr error
+				candidates, lookupErr = lookupPatientPrefillByDNI(ctx, tx, grant.OwnerID, grant.SpecialtyContextID, cleanDNI, false)
+				if lookupErr != nil {
+					return lookupErr
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			api.WriteError(w, err)
@@ -158,9 +170,10 @@ func (s *Service) StaffRoutes(mux *http.ServeMux, auth StaffAuthorizer) {
 			visibleID = patientID
 		}
 		api.WriteJSON(w, http.StatusOK, struct {
-			Duplicate bool   `json:"duplicate"`
-			PatientID *int64 `json:"patientId"`
-		}{Duplicate: duplicate, PatientID: visibleID})
+			Duplicate         bool                      `json:"duplicate"`
+			PatientID         *int64                    `json:"patientId"`
+			PrefillCandidates []PatientPrefillCandidate `json:"prefillCandidates,omitempty"`
+		}{Duplicate: duplicate, PatientID: visibleID, PrefillCandidates: candidates})
 	})
 
 	s.staffHandle(mux, auth, "POST "+base+"/patients", []string{clinics.PermPatientsCreate}, func(w http.ResponseWriter, r *http.Request, grant *clinics.StaffClinicalGrant) {

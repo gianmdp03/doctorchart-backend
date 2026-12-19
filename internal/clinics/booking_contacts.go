@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/syntah/doctorchart-backend-go/db"
 	"github.com/syntah/doctorchart-backend-go/internal/api"
 )
 
@@ -24,16 +25,18 @@ const (
 // BookingContactSuggestion holds administrative contact details reused from
 // previous bookings in the same workspace without touching clinical charts.
 type BookingContactSuggestion struct {
-	BookingID        string            `json:"bookingId"`
-	ContactName      string            `json:"contactName"`
-	ContactPhone     string            `json:"contactPhone"`
-	AttendeeName     string            `json:"attendeeName"`
-	DifferentPerson  bool              `json:"differentPerson"`
-	Document         string            `json:"document"`
-	Email            string            `json:"email"`
-	Answers          map[string]string `json:"answers"`
-	LastBookingStart time.Time         `json:"lastBookingStart"`
-	LastClinicName   string            `json:"lastClinicName"`
+	BookingID          string            `json:"bookingId"`
+	Source             string            `json:"source,omitempty"`
+	RegisteredRecordID string            `json:"registeredRecordId,omitempty"`
+	ContactName        string            `json:"contactName"`
+	ContactPhone       string            `json:"contactPhone"`
+	AttendeeName       string            `json:"attendeeName"`
+	DifferentPerson    bool              `json:"differentPerson"`
+	Document           string            `json:"document"`
+	Email              string            `json:"email"`
+	Answers            map[string]string `json:"answers"`
+	LastBookingStart   time.Time         `json:"lastBookingStart"`
+	LastClinicName     string            `json:"lastClinicName"`
 }
 
 type bookingContactQuery struct {
@@ -171,6 +174,7 @@ func scanBookingContactSuggestion(row pgx.Row) (BookingContactSuggestion, error)
 	}
 	item.DifferentPerson = !strings.EqualFold(strings.TrimSpace(item.AttendeeName), strings.TrimSpace(item.ContactName))
 	item.LastBookingStart = item.LastBookingStart.UTC()
+	item.Source = "BOOKING"
 	return item, nil
 }
 
@@ -317,6 +321,288 @@ func queryBookingContacts(ctx context.Context, q scheduleReader, workspace int64
 	return items, nil
 }
 
+func classifyBookingQuestion(key, label string) string {
+	combined := foldSearchText(strings.TrimSpace(key + " " + label))
+	switch {
+	case strings.Contains(combined, "afiliad") || strings.Contains(combined, "credencial") || strings.Contains(combined, "nro de socio") || strings.Contains(combined, "numero de socio"):
+		return "affiliate"
+	case strings.Contains(combined, "obra social") || strings.Contains(combined, "cobertura") || strings.Contains(combined, "prepaga") || strings.Contains(combined, "mutual") || strings.Contains(combined, "financiador"):
+		return "insurance"
+	case combined == "plan" || strings.HasPrefix(combined, "plan ") || strings.HasSuffix(combined, " plan") || strings.Contains(combined, "plan de salud"):
+		return "plan"
+	case strings.Contains(combined, "domicilio") || strings.Contains(combined, "direccion"):
+		return "address"
+	default:
+		return ""
+	}
+}
+
+func mergePatientDirectoryContacts(
+	ctx context.Context,
+	tx pgx.Tx,
+	ownerUser string,
+	workspace int64,
+	contextIDs []int64,
+	params bookingContactQuery,
+	items []BookingContactSuggestion,
+) ([]BookingContactSuggestion, error) {
+	if params.bookingID != 0 || len(contextIDs) == 0 {
+		return items, nil
+	}
+
+	digits := extractDigits(params.query)
+	tokens := searchTokens(params.query)
+	form, _, err := readBookingForm(ctx, tx, workspace)
+	if err != nil {
+		return nil, err
+	}
+
+	buildAnswers := func(provider, plan, affiliate, address string) map[string]string {
+		ans := map[string]string{}
+		for _, q := range form.Questions {
+			switch classifyBookingQuestion(q.Key, q.Label) {
+			case "insurance":
+				if provider != "" {
+					ans[q.Key] = provider
+				}
+			case "plan":
+				if plan != "" {
+					ans[q.Key] = plan
+				}
+			case "affiliate":
+				if affiliate != "" {
+					ans[q.Key] = affiliate
+				}
+			case "address":
+				if address != "" {
+					ans[q.Key] = address
+				}
+			}
+		}
+		return ans
+	}
+
+	indexByIdentity := map[string]int{}
+	for idx, it := range items {
+		nameKey := foldSearchText(strings.TrimSpace(it.AttendeeName))
+		if it.Document != "" {
+			indexByIdentity["dni:"+it.Document+"|"+nameKey] = idx
+			indexByIdentity["dni:"+it.Document] = idx
+		} else if nameKey != "" {
+			indexByIdentity["name:"+nameKey] = idx
+		}
+	}
+
+	for _, ctxID := range contextIDs {
+		if err := db.BindClinicalScope(ctx, tx, ownerUser, ctxID); err != nil {
+			return nil, err
+		}
+
+		args := []any{ownerUser, ctxID}
+		arg := func(v any) string {
+			args = append(args, v)
+			return "$" + strconv.Itoa(len(args))
+		}
+
+		matchers := []string{}
+		if len(tokens) > 0 {
+			textExpr := "lower(translate(p.full_name || ' ' || COALESCE(p.email, ''), " + arg(sqlFoldFrom) + ", " + arg(sqlFoldTo) + "))"
+			tokenChecks := make([]string, 0, len(tokens))
+			for _, tok := range tokens {
+				tokenChecks = append(tokenChecks, textExpr+" LIKE "+arg(tok)+" ESCAPE '\\'")
+			}
+			matchers = append(matchers, "("+strings.Join(tokenChecks, " AND ")+")")
+		}
+		if len(digits) >= 2 {
+			matchers = append(matchers, "(COALESCE(p.national_id, '') LIKE "+arg(escapeLike(digits)+"%")+" ESCAPE '\\')")
+			if len(digits) >= 4 {
+				matchers = append(matchers, "(COALESCE(p.national_id, '') LIKE "+arg("%"+escapeLike(digits)+"%")+" ESCAPE '\\')")
+			}
+		}
+		if len(digits) >= 3 {
+			matchers = append(matchers, "(regexp_replace(COALESCE(p.phone, ''), '[^0-9]', '', 'g') LIKE "+arg("%"+escapeLike(digits)+"%")+" ESCAPE '\\')")
+		}
+		if len(matchers) == 0 {
+			continue
+		}
+
+		digitsRef := arg(digits)
+		digitsPrefixRef := arg(escapeLike(digits) + "%")
+		limitRef := arg(params.limit)
+
+		sql := `SELECT
+			p.id::text,
+			p.full_name,
+			COALESCE(p.national_id, ''),
+			COALESCE(p.phone, ''),
+			COALESCE(p.email, ''),
+			COALESCE(p.address, ''),
+			COALESCE(p.insurance_info, '{}'::jsonb),
+			p.updated_at
+		FROM patients p
+		WHERE p.user_id = $1
+		  AND p.specialty_context_id = $2
+		  AND p.annulled_at IS NULL
+		  AND (` + strings.Join(matchers, " OR ") + `)
+		ORDER BY
+			CASE
+				WHEN ` + digitsRef + ` <> '' AND p.national_id = ` + digitsRef + ` THEN 0
+				WHEN ` + digitsRef + ` <> '' AND COALESCE(p.national_id, '') LIKE ` + digitsPrefixRef + ` ESCAPE '\' THEN 1
+				ELSE 2
+			END,
+			p.updated_at DESC,
+			p.id DESC
+		LIMIT ` + limitRef
+
+		rows, err := tx.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var pid, fullName, nationalID, phone, email, address string
+			var rawInsurance []byte
+			var updatedAt time.Time
+			if err := rows.Scan(&pid, &fullName, &nationalID, &phone, &email, &address, &rawInsurance, &updatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			fullName = strings.TrimSpace(fullName)
+			nationalID = strings.TrimSpace(nationalID)
+			if !dniPattern.MatchString(nationalID) {
+				nationalID = ""
+			}
+			phone = strings.TrimSpace(phone)
+			email = strings.TrimSpace(email)
+			address = strings.TrimSpace(address)
+			var ins struct {
+				ProviderName    string `json:"providerName"`
+				PlanName        string `json:"planName"`
+				AffiliateNumber string `json:"affiliateNumber"`
+			}
+			if len(rawInsurance) > 0 {
+				_ = json.Unmarshal(rawInsurance, &ins)
+			}
+			derivedAnswers := buildAnswers(
+				strings.TrimSpace(ins.ProviderName),
+				strings.TrimSpace(ins.PlanName),
+				strings.TrimSpace(ins.AffiliateNumber),
+				address,
+			)
+
+			nameKey := foldSearchText(fullName)
+			existingIdx := -1
+			if nationalID != "" {
+				if idx, ok := indexByIdentity["dni:"+nationalID+"|"+nameKey]; ok {
+					existingIdx = idx
+				} else if idx, ok := indexByIdentity["dni:"+nationalID]; ok && !items[idx].DifferentPerson {
+					existingIdx = idx
+				}
+			} else if nameKey != "" {
+				if idx, ok := indexByIdentity["name:"+nameKey]; ok {
+					existingIdx = idx
+				}
+			}
+
+			if existingIdx >= 0 {
+				if items[existingIdx].ContactPhone == "" && phone != "" {
+					items[existingIdx].ContactPhone = phone
+				}
+				if items[existingIdx].Email == "" && email != "" {
+					items[existingIdx].Email = email
+				}
+				for k, v := range derivedAnswers {
+					if items[existingIdx].Answers[k] == "" {
+						items[existingIdx].Answers[k] = v
+					}
+				}
+				continue
+			}
+
+			if len(items) >= params.limit {
+				continue
+			}
+			suggestion := BookingContactSuggestion{
+				BookingID:        "patient:" + pid,
+				Source:           "PATIENT",
+				ContactName:      fullName,
+				ContactPhone:     phone,
+				AttendeeName:     fullName,
+				DifferentPerson:  false,
+				Document:         nationalID,
+				Email:            email,
+				Answers:          derivedAnswers,
+				LastBookingStart: time.Time{},
+				LastClinicName:   "",
+			}
+			newIdx := len(items)
+			items = append(items, suggestion)
+			if nationalID != "" {
+				indexByIdentity["dni:"+nationalID+"|"+nameKey] = newIdx
+				indexByIdentity["dni:"+nationalID] = newIdx
+			} else if nameKey != "" {
+				indexByIdentity["name:"+nameKey] = newIdx
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	return items, nil
+}
+
+func doctorCompletedContextIDs(ctx context.Context, q scheduleReader, workspace int64) ([]int64, error) {
+	rows, err := q.Query(ctx, "SELECT id FROM doctor_specialty_contexts WHERE workspace_id=$1 AND onboarding_completed ORDER BY id LIMIT 10", workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func staffViewablePatientContextIDs(ctx context.Context, q scheduleReader, accessID string, workspace int64) ([]int64, error) {
+	var canView bool
+	if err := q.QueryRow(ctx, "SELECT 'patients_view' = ANY(permissions) FROM staff_access WHERE id=$1 AND workspace_id=$2 AND active", accessID, workspace).Scan(&canView); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !canView {
+		return nil, nil
+	}
+	rows, err := q.Query(ctx, `
+		SELECT x.specialty_context_id
+		FROM staff_access_specialties x
+		JOIN doctor_specialty_contexts sc ON sc.id = x.specialty_context_id AND sc.workspace_id = x.workspace_id
+		WHERE x.access_id = $1 AND x.workspace_id = $2 AND sc.onboarding_completed
+		ORDER BY x.specialty_context_id
+		LIMIT 10
+	`, accessID, workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *Service) bookingContacts(w http.ResponseWriter, r *http.Request, user string) error {
 	params, err := parseBookingContactQuery(r)
 	if err != nil {
@@ -326,9 +612,38 @@ func (s *Service) bookingContacts(w http.ResponseWriter, r *http.Request, user s
 	if err != nil {
 		return err
 	}
-	items, err := queryBookingContacts(r.Context(), s.pool, workspace, nil, params)
+	tx, err := s.pool.BeginTx(r.Context(), pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	items, err := queryBookingContacts(r.Context(), tx, workspace, nil, params)
+	if err != nil {
+		return err
+	}
+	if params.bookingID == 0 {
+		contextIDs, err := doctorCompletedContextIDs(r.Context(), tx, workspace)
+		if err != nil {
+			return err
+		}
+		items, err = mergePatientDirectoryContacts(r.Context(), tx, user, workspace, contextIDs, params, items)
+		if err != nil {
+			return err
+		}
+	} else if len(items) == 1 && items[0].Document != "" {
+		var bookingContextID int64
+		if err := tx.QueryRow(r.Context(), "SELECT specialty_context_id FROM bookings WHERE workspace_id=$1 AND id=$2", workspace, params.bookingID).Scan(&bookingContextID); err == nil && bookingContextID > 0 {
+			if bindErr := db.BindClinicalScope(r.Context(), tx, user, bookingContextID); bindErr == nil {
+				var recID string
+				if qErr := tx.QueryRow(r.Context(), "SELECT id::text FROM patients WHERE user_id=$1 AND specialty_context_id=$2 AND national_id=$3 AND annulled_at IS NULL LIMIT 1", user, bookingContextID, items[0].Document).Scan(&recID); qErr == nil {
+					items[0].RegisteredRecordID = recID
+				}
+			}
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	api.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -368,6 +683,16 @@ func (s *Service) staffBookingContacts(w http.ResponseWriter, r *http.Request) e
 	items, err := queryBookingContacts(r.Context(), tx, workspace, &clinicID, params)
 	if err != nil {
 		return err
+	}
+	if params.bookingID == 0 {
+		contextIDs, err := staffViewablePatientContextIDs(r.Context(), tx, admission.access, workspace)
+		if err != nil {
+			return err
+		}
+		items, err = mergePatientDirectoryContacts(r.Context(), tx, admission.owner, workspace, contextIDs, params, items)
+		if err != nil {
+			return err
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	api.WriteJSON(w, http.StatusOK, map[string]any{"items": items})

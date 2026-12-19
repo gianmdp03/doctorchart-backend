@@ -25,17 +25,17 @@ import (
 )
 
 type Service struct {
-	pool        *pgxpool.Pool
-	workspaces  *workspace.Store
-	forms       *wizard.Validator
-	rules       *billing.Rules
-	zone        *time.Location
-	growth      *growth.References
-	preterm     *growth.PretermReferences
-	files       *storage.Store
-	exports     chan struct{}
-	pdfCache    *pdfCache
-	pdfLimiter  *pdfLimiter
+	pool       *pgxpool.Pool
+	workspaces *workspace.Store
+	forms      *wizard.Validator
+	rules      *billing.Rules
+	zone       *time.Location
+	growth     *growth.References
+	preterm    *growth.PretermReferences
+	files      *storage.Store
+	exports    chan struct{}
+	pdfCache   *pdfCache
+	pdfLimiter *pdfLimiter
 }
 
 func New(pool *pgxpool.Pool, workspaces *workspace.Store, forms *wizard.Validator, rules *billing.Rules, files *storage.Store) (*Service, error) {
@@ -52,17 +52,17 @@ func New(pool *pgxpool.Pool, workspaces *workspace.Store, forms *wizard.Validato
 		return nil, err
 	}
 	return &Service{
-		pool:        pool,
-		workspaces:  workspaces,
-		forms:       forms,
-		rules:       rules,
-		zone:        zone,
-		growth:      growth,
-		preterm:     preterm,
-		files:       files,
-		exports:     make(chan struct{}, 2),
-		pdfCache:    newPDFCache(pdfCacheMaxEntries, pdfCacheMaxBytes, pdfCacheTTL),
-		pdfLimiter:  newPDFLimiter(pdfRateWindow, pdfRateLimit),
+		pool:       pool,
+		workspaces: workspaces,
+		forms:      forms,
+		rules:      rules,
+		zone:       zone,
+		growth:     growth,
+		preterm:    preterm,
+		files:      files,
+		exports:    make(chan struct{}, 2),
+		pdfCache:   newPDFCache(pdfCacheMaxEntries, pdfCacheMaxBytes, pdfCacheTTL),
+		pdfLimiter: newPDFLimiter(pdfRateWindow, pdfRateLimit),
 	}, nil
 }
 
@@ -697,17 +697,30 @@ func (s *Service) checkPatientDNI(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	var patientID *int64
+	var candidates []PatientPrefillCandidate
 	err = s.transaction(ctx, true, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT (
+		cleanDNI := strings.TrimSpace(dni)
+		if err := tx.QueryRow(ctx, `SELECT (
 			SELECT id FROM patients
 			WHERE user_id=$1 AND specialty_context_id=$2 AND national_id=$3 AND annulled_at IS NULL
-		)`, api.User(ctx).UserID, api.SpecialtyContextID(ctx), strings.TrimSpace(dni)).Scan(&patientID)
+		)`, api.User(ctx).UserID, api.SpecialtyContextID(ctx), cleanDNI).Scan(&patientID); err != nil {
+			return err
+		}
+		if patientID == nil {
+			var lookupErr error
+			candidates, lookupErr = lookupPatientPrefillByDNI(ctx, tx, api.User(ctx).UserID, api.SpecialtyContextID(ctx), cleanDNI, true)
+			if lookupErr != nil {
+				return lookupErr
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		api.WriteError(w, err)
 		return
 	}
 	api.WriteJSON(w, 200, struct {
-		PatientID *int64 `json:"patientId"`
-	}{patientID})
+		PatientID         *int64                    `json:"patientId"`
+		PrefillCandidates []PatientPrefillCandidate `json:"prefillCandidates,omitempty"`
+	}{patientID, candidates})
 }
