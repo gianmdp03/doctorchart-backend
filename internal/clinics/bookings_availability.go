@@ -9,7 +9,7 @@ import (
 )
 
 func validateBookedSchedules(ctx context.Context, q scheduleReader, workspace int64, now time.Time) error {
-	rows, err := q.Query(ctx, "SELECT "+bookingColumns+" FROM bookings b WHERE workspace_id=$1 AND end_at>$2 AND status IN ('CONFIRMED','CHECKED_IN') ORDER BY start_at,id", workspace, now)
+	rows, err := q.Query(ctx, "SELECT "+bookingColumns+" FROM bookings b WHERE workspace_id=$1 AND end_at>$2 AND status IN ('CONFIRMED','CHECKED_IN') AND NOT b.is_overbooking ORDER BY start_at,id", workspace, now)
 	if err != nil {
 		return err
 	}

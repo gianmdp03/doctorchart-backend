@@ -69,3 +69,33 @@ func resolveBookingSlot(ctx context.Context, q scheduleReader, clinic Clinic, st
 	}
 	return AvailableSlot{}, slotUnavailable()
 }
+
+func resolveOverbookingContext(ctx context.Context, q scheduleReader, workspace int64, clinic Clinic, requested string) (string, error) {
+	if requested != "" {
+		var id string
+		err := q.QueryRow(ctx, `SELECT id::text FROM doctor_specialty_contexts
+			WHERE workspace_id=$1 AND id=$2 AND onboarding_completed AND definition IS NOT NULL
+			  AND ($3='IN_PERSON' OR teleconsultation_enabled)`, workspace, requested, clinic.Modality).Scan(&id)
+		if err != nil {
+			return "", bookingContextConflict()
+		}
+		return id, nil
+	}
+	var id string
+	err := q.QueryRow(ctx, `SELECT c.id::text FROM clinic_specialty_contexts x
+		JOIN doctor_specialty_contexts c ON c.id=x.specialty_context_id AND c.workspace_id=$1
+		WHERE x.clinic_id=$2 AND c.onboarding_completed AND c.definition IS NOT NULL
+		  AND ($3='IN_PERSON' OR c.teleconsultation_enabled)
+		ORDER BY c.id LIMIT 1`, workspace, clinic.ID, clinic.Modality).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	err = q.QueryRow(ctx, `SELECT id::text FROM doctor_specialty_contexts
+		WHERE workspace_id=$1 AND onboarding_completed AND definition IS NOT NULL
+		  AND ($2='IN_PERSON' OR teleconsultation_enabled)
+		ORDER BY id LIMIT 1`, workspace, clinic.Modality).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	return "", api.Failure(409, "ONBOARDING_REQUIRED", "Completá la especialidad antes de crear un sobreturno.")
+}

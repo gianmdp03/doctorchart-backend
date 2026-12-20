@@ -94,6 +94,9 @@ func staffBookingDocument(raw json.RawMessage) (map[string]any, error) {
 	}
 	document := staffFields(b, "id", "clinicId", "start", "end", "status", "version",
 		"attendeeName", "contactName", "contactPhone", "createdAt", "updatedAt", "specialtyContextId", "rescheduleResponse")
+	if overbooking, ok := b["isOverbooking"].(bool); ok {
+		document["isOverbooking"] = overbooking
+	}
 	if clinic, ok := b["clinicSnapshot"].(map[string]any); ok {
 		document["clinicSnapshot"] = staffFields(clinic, "name", "timezone", "modality")
 	}
@@ -150,6 +153,8 @@ func (s *Service) staffDelegatedRoutes(mux *http.ServeMux, wrap func(func(http.R
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/bookings", wrap(s.staffBookings))
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/booking-form", wrap(s.getStaffBookingForm))
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/booking-contacts", wrap(s.staffBookingContacts))
+	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/patient-bookings", wrap(s.staffPatientBookings))
+	mux.HandleFunc("POST "+base+"/bookings/batch-cancel", wrap(s.staffBatchCancelBookings))
 	mux.HandleFunc("GET "+base+"/clinics/{clinicId}/availability", wrap(func(w http.ResponseWriter, r *http.Request) error {
 		a, err := s.staffAdmission(r, "view")
 		if err != nil {

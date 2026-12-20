@@ -221,6 +221,16 @@ func TestBookingConfirmationAndReminderExplainHowToManageTheBooking(t *testing.T
 			t.Fatal("incorrect booking instructions or private information in email")
 		}
 	}
+	// Process the second scheduled reminder (same-day HTML reminder).
+	processMail(t, notices)
+	if sender.count() != 4 {
+		t.Fatal("expected same-day reminder to be delivered as the fourth email")
+	}
+	sameDay := sender.messages[3]
+	if !strings.Contains(sameDay.Subject, "Hoy tenés turno") || !strings.Contains(sameDay.HTML, "Hoy tenés turno") ||
+		!strings.Contains(sameDay.HTML, booking.Specialty.Name) || strings.Contains(sameDay.Text, "Persona atendida") {
+		t.Fatalf("unexpected same-day reminder content: subject=%q", sameDay.Subject)
+	}
 }
 func TestNotificationMailServiceFailureRetryRestartAndLeaseRecovery(t *testing.T) {
 	f, c, _, _, n, sender := notificationFixture(t)

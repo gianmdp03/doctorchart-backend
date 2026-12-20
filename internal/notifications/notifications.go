@@ -51,6 +51,12 @@ type Message struct {
 	Start       time.Time      `json:"start,omitempty"`
 	Timezone    string         `json:"timezone,omitempty"`
 	MeetingURL  string         `json:"meetingUrl,omitempty"`
+	SameDay     bool           `json:"sameDay,omitempty"`
+	DoctorName  string         `json:"doctorName,omitempty"`
+	ClinicName  string         `json:"clinicName,omitempty"`
+	Address     string         `json:"address,omitempty"`
+	Specialty   string         `json:"specialty,omitempty"`
+	Modality    string         `json:"modality,omitempty"`
 	Change      *bookingChange `json:"change,omitempty"`
 }
 
@@ -63,6 +69,40 @@ type bookingChange struct {
 
 const staffInvitationKeyPrefix = "staff-invitation:"
 const bookingEmailKeyPrefix = "booking-email:"
+const bookingReminderSameDaySuffix = "BOOKING_REMINDER_SAME_DAY"
+
+// sameDayReminderDue computes when to send the same-day reminder in the clinic's
+// local timezone: 08:00 local for daytime appointments (>= 09:00), 2 hours before
+// for early-morning appointments (< 09:00, clamped to 00:00 of the same day), or
+// 2 hours before if booked on the same day after 08:00 with at least 3 hours lead time.
+func sameDayReminderDue(now, start time.Time, zone *time.Location) (time.Time, bool) {
+	if !start.After(now) || zone == nil {
+		return time.Time{}, false
+	}
+	localStart := start.In(zone)
+	morning := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 8, 0, 0, 0, zone)
+	dayStart := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 0, 0, 0, 0, zone)
+
+	var due time.Time
+	if start.Sub(morning) >= time.Hour {
+		due = morning
+	} else {
+		due = start.Add(-2 * time.Hour)
+		if due.Before(dayStart) {
+			due = dayStart
+		}
+	}
+	if due.After(now) {
+		return due.UTC(), true
+	}
+	if start.Sub(now) >= 3*time.Hour {
+		fallback := start.Add(-2 * time.Hour)
+		if fallback.After(now) && !fallback.Before(dayStart) {
+			return fallback.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
 
 func Token() string {
 	var raw [32]byte
@@ -221,10 +261,16 @@ func (s *Service) BookingChanged(ctx context.Context, tx pgx.Tx, id, version, ev
 	var m Message
 	var change bookingChange
 	err := tx.QueryRow(ctx, `SELECT p.email,b.start_at,b.clinic_snapshot->>'timezone',coalesce(profile.public_id::text,''),
-		p.reference::text
+		p.reference::text,
+		coalesce(nullif(btrim(p.doctor_name),''), nullif(btrim(profile.name),''), ''),
+		coalesce(nullif(btrim(b.clinic_snapshot->>'name'),''), p.clinic_name, ''),
+		coalesce(nullif(btrim(b.clinic_snapshot->>'publicAddress'),''), nullif(btrim(b.clinic_snapshot->>'address'),''), p.address, ''),
+		coalesce(b.specialty_snapshot->>'name',''),
+		coalesce(b.clinic_snapshot->>'modality','IN_PERSON')
 		FROM booking_public_details p JOIN bookings b ON b.id=p.booking_id
 		LEFT JOIN booking_publications profile ON profile.workspace_id=b.workspace_id AND profile.published
-		WHERE b.id=$1`, id).Scan(&m.To, &m.Start, &m.Timezone, &change.PublicID, &change.Reference)
+		WHERE b.id=$1`, id).Scan(&m.To, &m.Start, &m.Timezone, &change.PublicID, &change.Reference,
+		&m.DoctorName, &m.ClinicName, &m.Address, &m.Specialty, &m.Modality)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -242,25 +288,38 @@ func (s *Service) BookingChanged(ctx context.Context, tx pgx.Tx, id, version, ev
 			m.Change.Reason = *reason
 		}
 	}
-	enqueue := func(kind string, due time.Time) error {
-		raw, err := json.Marshal(m)
+	enqueue := func(kind, keySuffix string, msg Message, due time.Time) error {
+		raw, err := json.Marshal(msg)
 		if err != nil {
 			return err
 		}
-		key := bookingEmailKeyPrefix + id + ":" + version + ":" + kind
+		key := bookingEmailKeyPrefix + id + ":" + version + ":" + keySuffix
 		_, err = tx.Exec(ctx, "INSERT INTO notification_outbox(dedup_key,kind,booking_id,booking_version,payload,due_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(dedup_key) DO NOTHING",
 			key, kind, id, version, s.seal(raw, key), due)
 		return err
 	}
 	if kind != "BOOKING_REMINDER" {
-		if err = enqueue(kind, m.Date); err != nil {
+		if err = enqueue(kind, kind, m, m.Date); err != nil {
 			return false, err
 		}
 	}
-	if due := m.Start.Add(-24 * time.Hour); status == "CONFIRMED" && !proposal && due.After(m.Date) {
-		m.Change = nil
-		if err = enqueue("BOOKING_REMINDER", due); err != nil {
-			return false, err
+	if status == "CONFIRMED" && !proposal {
+		reminder := m
+		reminder.Change = nil
+		reminder.SameDay = false
+		if due := reminder.Start.Add(-24 * time.Hour); due.After(reminder.Date) {
+			if err = enqueue("BOOKING_REMINDER", "BOOKING_REMINDER", reminder, due); err != nil {
+				return false, err
+			}
+		}
+		if zone, zoneErr := time.LoadLocation(reminder.Timezone); zoneErr == nil {
+			if sameDayDue, ok := sameDayReminderDue(reminder.Date, reminder.Start, zone); ok {
+				sameDay := reminder
+				sameDay.SameDay = true
+				if err = enqueue("BOOKING_REMINDER", bookingReminderSameDaySuffix, sameDay, sameDayDue); err != nil {
+					return false, err
+				}
+			}
 		}
 	}
 	return proposal, nil

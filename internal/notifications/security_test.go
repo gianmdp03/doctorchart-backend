@@ -216,3 +216,89 @@ func TestRescheduleProposalEmailOffersBothActions(t *testing.T) {
 		}
 	}
 }
+
+func TestSameDayReminderScheduleTiming(t *testing.T) {
+	ba, err := time.LoadLocation("America/Argentina/Buenos_Aires")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Booked a day earlier for 14:30 -> due at 08:00 local on the appointment day.
+	now := time.Date(2030, 5, 10, 11, 0, 0, 0, ba)
+	start := time.Date(2030, 5, 11, 14, 30, 0, 0, ba)
+	due, ok := sameDayReminderDue(now.UTC(), start.UTC(), ba)
+	want := time.Date(2030, 5, 11, 8, 0, 0, 0, ba).UTC()
+	if !ok || !due.Equal(want) {
+		t.Fatalf("standard daytime due = (%v, %v), want (%v, true)", due, ok, want)
+	}
+
+	// Early-morning 08:00 appointment -> due 2 hours before (06:00 local).
+	earlyStart := time.Date(2030, 5, 11, 8, 0, 0, 0, ba)
+	due, ok = sameDayReminderDue(now.UTC(), earlyStart.UTC(), ba)
+	want = time.Date(2030, 5, 11, 6, 0, 0, 0, ba).UTC()
+	if !ok || !due.Equal(want) {
+		t.Fatalf("early morning due = (%v, %v), want (%v, true)", due, ok, want)
+	}
+
+	// Booked same day at 09:00 for 16:00 -> due 2 hours before (14:00 local).
+	sameDayNow := time.Date(2030, 5, 11, 9, 0, 0, 0, ba)
+	sameDayStart := time.Date(2030, 5, 11, 16, 0, 0, 0, ba)
+	due, ok = sameDayReminderDue(sameDayNow.UTC(), sameDayStart.UTC(), ba)
+	want = time.Date(2030, 5, 11, 14, 0, 0, 0, ba).UTC()
+	if !ok || !due.Equal(want) {
+		t.Fatalf("same-day booking due = (%v, %v), want (%v, true)", due, ok, want)
+	}
+
+	// Booked same day only 90 minutes before -> skip to avoid redundant email.
+	shortNow := time.Date(2030, 5, 11, 14, 30, 0, 0, ba)
+	if _, ok := sameDayReminderDue(shortNow.UTC(), sameDayStart.UTC(), ba); ok {
+		t.Fatal("expected same-day reminder to be skipped when lead time < 3h")
+	}
+}
+
+func TestSameDayReminderRendersInPersonAndTeleconsultationHTML(t *testing.T) {
+	s := &Service{origin: "https://doctorchart.example"}
+	inPerson := Message{
+		Date:       time.Date(2030, 5, 10, 12, 0, 0, 0, time.UTC),
+		To:         "patient@example.invalid",
+		Start:      time.Date(2030, 5, 11, 17, 30, 0, 0, time.UTC), // 14:30 ART
+		Timezone:   "America/Argentina/Buenos_Aires",
+		SameDay:    true,
+		DoctorName: "Dra. Ana <script>Pérez</script>",
+		ClinicName: "Consultorio Centro",
+		Address:    "Av. Santa Fe 1234, CABA",
+		Specialty:  "Cardiología",
+		Modality:   "IN_PERSON",
+	}
+	msg, err := s.render("BOOKING_REMINDER", "booking-email:1:1:BOOKING_REMINDER_SAME_DAY", inPerson)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Subject != "Hoy tenés turno a las 14:30" {
+		t.Fatalf("unexpected subject: %q", msg.Subject)
+	}
+	for _, want := range []string{
+		"Hoy tenés turno", "11/05/2030 a las 14:30", "Consultorio Centro",
+		"Av. Santa Fe 1234, CABA", "Cardiología", "Presencial",
+		"https://doctorchart.example/appointments/confirmation", "Mis turnos",
+	} {
+		if !strings.Contains(msg.HTML, want) || !strings.Contains(msg.Text, want) {
+			t.Fatalf("missing %q in HTML or Text", want)
+		}
+	}
+	if strings.Contains(msg.HTML, "<script>") || !strings.Contains(msg.HTML, "&lt;script&gt;") {
+		t.Fatal("HTML template did not escape doctor name")
+	}
+
+	tele := inPerson
+	tele.Modality = "TELECONSULTATION"
+	tele.Address = "Debe ocultarse"
+	tele.MeetingURL = "https://meet.google.com/abc-defg-hij"
+	teleMsg, err := s.render("BOOKING_REMINDER", "booking-email:2:1:BOOKING_REMINDER_SAME_DAY", tele)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(teleMsg.HTML, tele.MeetingURL) || !strings.Contains(teleMsg.HTML, "Ingresar a Google Meet") ||
+		strings.Contains(teleMsg.HTML, "Debe ocultarse") || strings.Contains(teleMsg.Text, "Debe ocultarse") {
+		t.Fatal("teleconsultation same-day reminder did not show Meet link or leaked physical address")
+	}
+}

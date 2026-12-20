@@ -42,6 +42,7 @@ type Booking struct {
 	RescheduleResponse string            `json:"rescheduleResponse,omitempty"`
 	MeetingURL         string            `json:"meetingUrl,omitempty"`
 	MeetingStatus      string            `json:"meetingStatus,omitempty"`
+	IsOverbooking      bool              `json:"isOverbooking"`
 }
 
 const latestBookingResponse = `SELECT e.after_document->>'rescheduleResponse'
@@ -53,12 +54,12 @@ const latestBookingMeetingURL = `SELECT CASE WHEN m.status='READY' AND b.status 
 
 const latestBookingMeetingStatus = `SELECT m.status FROM booking_teleconsultation_meetings m WHERE m.booking_id=b.id`
 
-const bookingColumns = "b.id::text,b.clinic_id::text,b.start_at,b.end_at,b.status,b.version::text,COALESCE(b.attendee_name,b.contact_name),b.contact_name,b.contact_phone,b.created_at,b.updated_at,b.specialty_context_id::text,b.specialty_snapshot,b.clinic_snapshot,b.provenance,COALESCE((" + latestBookingResponse + "), ''),COALESCE((" + latestBookingMeetingURL + "), ''),COALESCE((" + latestBookingMeetingStatus + "), '')"
+const bookingColumns = "b.id::text,b.clinic_id::text,b.start_at,b.end_at,b.status,b.version::text,COALESCE(b.attendee_name,b.contact_name),b.contact_name,b.contact_phone,b.created_at,b.updated_at,b.specialty_context_id::text,b.specialty_snapshot,b.clinic_snapshot,b.provenance,COALESCE((" + latestBookingResponse + "), ''),COALESCE((" + latestBookingMeetingURL + "), ''),COALESCE((" + latestBookingMeetingStatus + "), ''),b.is_overbooking"
 
 func scanBooking(row pgx.Row) (Booking, error) {
 	var b Booking
 	var specialty, clinic, provenance []byte
-	err := row.Scan(&b.ID, &b.ClinicID, &b.Start, &b.End, &b.Status, &b.Version, &b.AttendeeName, &b.ContactName, &b.ContactPhone, &b.CreatedAt, &b.UpdatedAt, &b.ContextID, &specialty, &clinic, &provenance, &b.RescheduleResponse, &b.MeetingURL, &b.MeetingStatus)
+	err := row.Scan(&b.ID, &b.ClinicID, &b.Start, &b.End, &b.Status, &b.Version, &b.AttendeeName, &b.ContactName, &b.ContactPhone, &b.CreatedAt, &b.UpdatedAt, &b.ContextID, &specialty, &clinic, &provenance, &b.RescheduleResponse, &b.MeetingURL, &b.MeetingStatus, &b.IsOverbooking)
 	if err == nil {
 		err = json.Unmarshal(specialty, &b.Specialty)
 	}
@@ -110,6 +111,8 @@ func (s *Service) bookingRoutes(mux *http.ServeMux, wrap func(func(http.Response
 	mux.HandleFunc("GET /api/doctorchart/bookings", wrap(s.listBookings))
 	mux.HandleFunc("GET /api/doctorchart/bookings/form", wrap(s.getBookingForm))
 	mux.HandleFunc("GET /api/doctorchart/bookings/contacts", wrap(s.bookingContacts))
+	mux.HandleFunc("GET /api/doctorchart/bookings/patient-bookings", wrap(s.patientBookings))
+	mux.HandleFunc("POST /api/doctorchart/bookings/batch-cancel", wrap(s.batchCancelBookings))
 	mux.HandleFunc("GET /api/doctorchart/bookings/{id}", wrap(func(w http.ResponseWriter, r *http.Request, u string) error {
 		b, err := ownedBooking(r.Context(), s.pool, u, r.PathValue("id"))
 		if err != nil {
@@ -234,6 +237,8 @@ type bookingRequest struct {
 	Reason          *string              `json:"reason,omitempty"`
 	ContextID       string               `json:"specialtyContextId,omitempty"`
 	Portal          *bookingPortalIntake `json:"portal,omitempty"`
+	IsOverbooking   bool                 `json:"isOverbooking,omitempty"`
+	DurationMinutes int                  `json:"durationMinutes,omitempty"`
 }
 
 var idempotencyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{16,128}$`)
@@ -262,13 +267,13 @@ func decodeBooking(w http.ResponseWriter, r *http.Request, op string) (bookingRe
 	allowed := []string{"expectedVersion", "status", "reason"}
 	required := []string{"expectedVersion", "status"}
 	if op == "create" {
-		allowed = []string{"clinicId", "start", "patientId", "contactName", "contactPhone", "attendeeName", "specialtyContextId", "portal"}
+		allowed = []string{"clinicId", "start", "patientId", "contactName", "contactPhone", "attendeeName", "specialtyContextId", "portal", "isOverbooking", "durationMinutes"}
 		required = []string{"clinicId", "start", "contactName"}
 	}
 	if op == "reschedule" {
 		allowed = []string{"expectedVersion", "clinicId", "start"}
 		required = allowed
-		allowed = append(allowed, "specialtyContextId", "reason")
+		allowed = append(allowed, "specialtyContextId", "reason", "durationMinutes")
 	}
 	if err = api.Only(body, allowed...); err != nil {
 		return bookingRequest{}, "", "", err
@@ -322,6 +327,20 @@ func decodeBooking(w http.ResponseWriter, r *http.Request, op string) (bookingRe
 		}
 	}
 	if op == "create" {
+		if request.IsOverbooking {
+			if request.DurationMinutes == 0 {
+				request.DurationMinutes = 30
+			}
+			if request.DurationMinutes < 5 || request.DurationMinutes > 480 {
+				return request, "", "", field("durationMinutes", "INVALID_DURATION")
+			}
+			startAt, _ := bookingInstant(request.Start)
+			if startAt.Second() != 0 || startAt.Nanosecond() != 0 {
+				return request, "", "", field("start", "INVALID_TIMESTAMP")
+			}
+		} else if request.DurationMinutes != 0 {
+			return request, "", "", field("durationMinutes", "UNEXPECTED_FIELD")
+		}
 		if request.Portal != nil {
 			if err = request.Portal.validate(); err != nil {
 				return request, "", "", err
@@ -398,6 +417,9 @@ func (s *Service) applyBooking(w http.ResponseWriter, r *http.Request, user, op 
 		return err
 	}
 	staff := staffFrom(r.Context())
+	if request.IsOverbooking && public != nil {
+		return publicDenied()
+	}
 	if request.PatientID != nil {
 		return api.Failure(403, "PATIENT_LINK_FORBIDDEN", "Los turnos se gestionan independientemente de las fichas clínicas.")
 	}
@@ -566,47 +588,90 @@ func (s *Service) applyBooking(w http.ResponseWriter, r *http.Request, user, op 
 			return api.Failure(409, "CLINIC_STATE_CONFLICT", "El consultorio no está activo.")
 		}
 		start, _ := bookingInstant(request.Start)
-		// Reuse M3's cross-clinic guard for the exact local dates being booked,
-		// including zone/date-line margins if tzdata changed after configuration.
-		location, zoneErr := time.LoadLocation(clinic.Timezone)
-		if zoneErr != nil {
-			return zoneErr
+		overbooking := (op == "create" && request.IsOverbooking) || (op == "reschedule" && previous.IsOverbooking)
+		if !overbooking && request.DurationMinutes != 0 {
+			return field("durationMinutes", "UNEXPECTED_FIELD")
 		}
-		local := start.In(location)
-		date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
-		agendas, agendaErr := readAgendas(ctx, tx, workspace)
-		if agendaErr != nil {
-			return agendaErr
-		}
-		if agendaErr = checkAgendaConflicts(ctx, agendas, date.AddDate(0, 0, -2), 5); agendaErr != nil {
-			if failure, ok := agendaErr.(*api.Error); ok && failure.Code == "SCHEDULE_CONFLICT" {
+		var end time.Time
+		var contextID string
+		var specialty, clinicSnapshot, provenance []byte
+		if overbooking {
+			if start.Second() != 0 || start.Nanosecond() != 0 {
+				return field("start", "INVALID_TIMESTAMP")
+			}
+			duration := request.DurationMinutes
+			if op == "reschedule" && duration == 0 {
+				duration = int(previous.End.Sub(previous.Start).Minutes())
+			}
+			if duration < 5 || duration > 480 {
+				return field("durationMinutes", "INVALID_DURATION")
+			}
+			end = start.Add(time.Duration(duration) * time.Minute)
+			if op == "reschedule" {
+				if request.ContextID != "" && request.ContextID != previous.ContextID {
+					return bookingContextConflict()
+				}
+				contextID = previous.ContextID
+			} else {
+				contextID, err = resolveOverbookingContext(ctx, tx, workspace, clinic, request.ContextID)
+				if err != nil {
+					return err
+				}
+			}
+			if err = tx.QueryRow(ctx, `SELECT jsonb_build_object('id',s.id::text,'code',s.code,'name',s.display_name),public.booking_clinic_snapshot($2) FROM doctor_specialty_contexts c JOIN specialties s ON s.id=c.specialty_id WHERE c.id=$1 AND c.workspace_id=$3`, contextID, clinic.ID, workspace).Scan(&specialty, &clinicSnapshot); err != nil {
+				return err
+			}
+			provenance, err = json.Marshal(map[string]any{
+				"kind":        "OVERBOOKING",
+				"slotMinutes": duration,
+				"timezone":    clinic.Timezone,
+			})
+			if err != nil {
+				return err
+			}
+		} else {
+			// Reuse M3's cross-clinic guard for the exact local dates being booked,
+			// including zone/date-line margins if tzdata changed after configuration.
+			location, zoneErr := time.LoadLocation(clinic.Timezone)
+			if zoneErr != nil {
+				return zoneErr
+			}
+			local := start.In(location)
+			date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
+			agendas, agendaErr := readAgendas(ctx, tx, workspace)
+			if agendaErr != nil {
+				return agendaErr
+			}
+			if agendaErr = checkAgendaConflicts(ctx, agendas, date.AddDate(0, 0, -2), 5); agendaErr != nil {
+				if failure, ok := agendaErr.(*api.Error); ok && failure.Code == "SCHEDULE_CONFLICT" {
+					return slotUnavailable()
+				}
+				return agendaErr
+			}
+			var slot AvailableSlot
+			slot, err = resolveBookingSlot(ctx, tx, clinic, start, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			end = slot.End
+			contextID = slot.contextID
+			if (request.ContextID != "" && request.ContextID != slot.contextID) || (op == "reschedule" && previous.ContextID != slot.contextID) {
+				return bookingContextConflict()
+			}
+			if err = tx.QueryRow(ctx, `SELECT jsonb_build_object('id',s.id::text,'code',s.code,'name',s.display_name),public.booking_clinic_snapshot($2),public.booking_block_snapshot($3) FROM doctor_specialty_contexts c JOIN specialties s ON s.id=c.specialty_id WHERE c.id=$1 AND c.workspace_id=$4`, slot.contextID, clinic.ID, slot.blockID, workspace).Scan(&specialty, &clinicSnapshot, &provenance); err != nil {
+				return err
+			}
+			var occupied bool
+			excluded := "0"
+			if op == "reschedule" {
+				excluded = previous.ID
+			}
+			if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM bookings WHERE workspace_id=$1 AND status<>'CANCELLED' AND id<>$4 AND start_at<$3 AND end_at>$2)", workspace, start, end, excluded).Scan(&occupied); err != nil {
+				return err
+			}
+			if occupied {
 				return slotUnavailable()
 			}
-			return agendaErr
-		}
-		var slot AvailableSlot
-		slot, err = resolveBookingSlot(ctx, tx, clinic, start, time.Now().UTC())
-		if err != nil {
-			return err
-		}
-		end := slot.End
-		if (request.ContextID != "" && request.ContextID != slot.contextID) || (op == "reschedule" && previous.ContextID != slot.contextID) {
-			return bookingContextConflict()
-		}
-		var specialty, clinicSnapshot, provenance []byte
-		if err = tx.QueryRow(ctx, `SELECT jsonb_build_object('id',s.id::text,'code',s.code,'name',s.display_name),public.booking_clinic_snapshot($2),public.booking_block_snapshot($3) FROM doctor_specialty_contexts c JOIN specialties s ON s.id=c.specialty_id WHERE c.id=$1 AND c.workspace_id=$4`, slot.contextID, clinic.ID, slot.blockID, workspace).Scan(&specialty, &clinicSnapshot, &provenance); err != nil {
-			return err
-		}
-		var occupied bool
-		excluded := "0"
-		if op == "reschedule" {
-			excluded = previous.ID
-		}
-		if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM bookings WHERE workspace_id=$1 AND status<>'CANCELLED' AND id<>$4 AND start_at<$3 AND end_at>$2)", workspace, start, end, excluded).Scan(&occupied); err != nil {
-			return err
-		}
-		if occupied {
-			return slotUnavailable()
 		}
 		if op == "create" {
 			if p := snapshot.PlanPolicy; p != nil && p.MaxAppointments >= 0 {
@@ -619,7 +684,7 @@ func (s *Service) applyBooking(w http.ResponseWriter, r *http.Request, user, op 
 				}
 			}
 			status = 201
-			result, err = scanBooking(tx.QueryRow(ctx, "INSERT INTO bookings AS b(workspace_id,clinic_id,start_at,end_at,contact_name,contact_phone,attendee_name,specialty_context_id,specialty_snapshot,clinic_snapshot,provenance) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING "+bookingColumns, workspace, clinic.ID, start, end, request.ContactName, request.ContactPhone, request.AttendeeName, slot.contextID, json.RawMessage(specialty), json.RawMessage(clinicSnapshot), json.RawMessage(provenance)))
+			result, err = scanBooking(tx.QueryRow(ctx, "INSERT INTO bookings AS b(workspace_id,clinic_id,start_at,end_at,contact_name,contact_phone,attendee_name,specialty_context_id,specialty_snapshot,clinic_snapshot,provenance,is_overbooking) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING "+bookingColumns, workspace, clinic.ID, start, end, request.ContactName, request.ContactPhone, request.AttendeeName, contextID, json.RawMessage(specialty), json.RawMessage(clinicSnapshot), json.RawMessage(provenance), overbooking))
 		} else {
 			kind = "RESCHEDULED"
 			result, err = scanBooking(tx.QueryRow(ctx, "UPDATE bookings b SET clinic_id=$1,start_at=$2,end_at=$3,clinic_snapshot=$5,provenance=$6,version=version+1,updated_at=clock_timestamp() WHERE id=$4 RETURNING "+bookingColumns, clinic.ID, start, end, previous.ID, json.RawMessage(clinicSnapshot), json.RawMessage(provenance)))
