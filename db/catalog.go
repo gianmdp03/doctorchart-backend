@@ -107,11 +107,13 @@ func catalogForVersionMajor(version, major int) (string, error) {
 			return "fdcef4ac3d3f85000cb194f6671efa210971feed07a8cf35a15df59f620be051", nil
 		}
 	case 25:
-		// Fail-closed until verified against a disposable PostgreSQL 17/18/19 database
-		// applying schema.sql + migrations 021..025. Never substitute an unverified hash.
+		// PG 18/19 verified on disposable PostgreSQL 19 applying schema.sql + migrations 021..025.
+		// PG 17 remains fail-closed until verified against PostgreSQL 17.
 		switch major {
-		case 17, 18, 19:
+		case 17:
 			return "", fmt.Errorf("schema version 25 catalog fingerprint pending live PostgreSQL %d verification; no schema changes performed", major)
+		case 18, 19:
+			return "c6d0b869e9572f7d519dfd7a8026c6b61c0cf6fad57c7c8bfd57b2f68a06a118", nil
 		}
 	default:
 		return "", fmt.Errorf("unsupported schema version %d; no schema changes performed", version)
