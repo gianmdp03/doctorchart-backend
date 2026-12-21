@@ -50,3 +50,12 @@ rutas reales, uso de .env.production, construcción por servicio, comprobaciones
 posteriores y reinicialización acotada de bases cuando el propietario la autoriza.
 Leer esta guía no autoriza commits, pushes, despliegues ni wipes. Preservar las
 políticas de esquema y los cambios locales de este repositorio.
+
+Cuando el propietario solicite subir, desplegar o conectarse al VPS, leer las
+credenciales de acceso desde `C:\vps.txt` (nunca copiar, registrar ni exponer
+el usuario o contraseña en commits, logs, respuestas o archivos del repositorio).
+Para conectarse sin claves SSH, usar Python con `paramiko` (`pip install paramiko`):
+parsear IP, `Usuario` y `Contraseña` desde `C:\vps.txt`, abrir conexión con
+`paramiko.SSHClient()` + `set_missing_host_key_policy(paramiko.AutoAddPolicy())`
++ `connect(ip, username=user, password=password)` y ejecutar comandos o subir
+archivos con `exec_command` / `open_sftp()`.
