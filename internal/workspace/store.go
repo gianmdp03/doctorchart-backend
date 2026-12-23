@@ -210,7 +210,12 @@ func databaseError(err error) error {
 		return api.Failure(409, "VERSION_CONFLICT", "La configuración cambió. Actualizá los datos antes de guardar.")
 	}
 	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "22001" {
+		slog.Warn("workspace value exceeded column limit", "pgCode", pg.Code, "table", pg.TableName, "column", pg.ColumnName)
+		return api.Failure(400, "VALUE_TOO_LONG", "Uno de los textos ingresados supera el límite máximo permitido. Acortalo antes de guardar.")
+	}
 	if errors.As(err, &pg) && (pg.Code == "23505" || pg.Code == "23503" || pg.Code == "23514" || pg.Code == "23502") {
+		slog.Warn("workspace constraint conflict", "pgCode", pg.Code, "table", pg.TableName, "constraint", pg.ConstraintName)
 		return api.Failure(409, "VERSION_CONFLICT", "La configuración cambió. Actualizá los datos antes de guardar.")
 	}
 	return err

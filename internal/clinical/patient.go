@@ -232,7 +232,17 @@ func clinicalDBError(err error) error {
 	if errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == "patients_active_national_id_idx" {
 		return api.Failure(409, "PATIENT_DNI_ALREADY_EXISTS", "Ya tenés un paciente con este DNI en esta especialidad.")
 	}
-	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "23") || pg.Code == "22001") {
+	if errors.As(err, &pg) && pg.Code == "22001" {
+		slog.Warn("clinical value exceeded column limit", "pgCode", pg.Code, "table", pg.TableName, "column", pg.ColumnName)
+		return api.Failure(400, "VALUE_TOO_LONG", "Uno de los textos ingresados supera el límite máximo permitido. Acortalo antes de guardar.")
+	}
+	if errors.As(err, &pg) && pg.Code == "23514" && pg.ConstraintName == "clinical_encounters_disease_check" {
+		return api.Failure(400, "INVALID_FORM_VALUES", "El campo Enfermedad supera el límite máximo de 240 caracteres.")
+	}
+	if errors.Is(err, pgx.ErrNoRows) || errors.As(err, &pg) && strings.HasPrefix(pg.Code, "23") {
+		if pg != nil {
+			slog.Warn("clinical constraint conflict", "pgCode", pg.Code, "table", pg.TableName, "constraint", pg.ConstraintName)
+		}
 		return api.Failure(409, "VERSION_CONFLICT", "La configuración cambió. Actualizá los datos antes de guardar.")
 	}
 	return err

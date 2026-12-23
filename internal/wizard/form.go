@@ -46,12 +46,19 @@ func personalTextError(key, value string) string {
 	}
 	switch key {
 	case "sys_email", "email", "patient.email":
+		if api.JavaLength(value) > 255 {
+			return "OUT_OF_RANGE"
+		}
 		if !emailInput.MatchString(value) {
 			return "INVALID_EMAIL"
 		}
 	case "sys_dni", "nationalId", "patient.nationalId":
 		if !ValidNationalID(value) {
 			return "INVALID_DNI"
+		}
+	case "address", "patient.address", "bloodType", "patient.bloodType", "identity", "fullName", "patient.fullName", "sys_firstName", "firstName", "patient.firstName", "sys_lastName", "lastName", "patient.lastName":
+		if api.JavaLength(value) > 255 {
+			return "OUT_OF_RANGE"
 		}
 	}
 	return ""
@@ -355,6 +362,21 @@ func (v *Validator) evaluate(form, values, context, previous map[string]any) (Ev
 		}
 	}
 	result.Projections = ClinicalProjections(form, result.Values)
+	if fullName, ok := result.Projections["patient.fullName"].(string); ok && api.JavaLength(strings.TrimSpace(fullName)) > 255 {
+		target := "sys_lastName"
+		if _, exists := fields[target]; !exists {
+			target = findProjectedFieldKey(fields, visible, "patient.fullName")
+		}
+		if target == "" {
+			target = "fullName"
+		}
+		return result, &api.Error{
+			Status:  400,
+			Code:    "INVALID_FORM_VALUES",
+			Message: "El nombre completo del paciente no puede superar los 255 caracteres.",
+			Errors:  []api.FieldError{{Path: valuePath(target), Code: "OUT_OF_RANGE"}},
+		}
+	}
 	return result, nil
 }
 

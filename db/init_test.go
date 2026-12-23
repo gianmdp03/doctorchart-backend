@@ -97,6 +97,7 @@ func TestBaselineRejectsDriftWithoutRepair(t *testing.T) {
 		"ALTER TABLE doctor_google_connections DROP COLUMN google_email", "ALTER TABLE booking_teleconsultation_meetings DROP COLUMN meeting_url",
 		"DROP TABLE staff_access_specialties", "ALTER TABLE staff_access DROP CONSTRAINT staff_access_permissions_check",
 		"ALTER TABLE bookings DROP COLUMN is_overbooking", "ALTER TABLE bookings DROP CONSTRAINT bookings_owner_interval_exclusion",
+		"ALTER TABLE clinical_encounters ALTER COLUMN primary_diagnosis_description TYPE varchar(255)",
 	} {
 		t.Run(mutation, func(t *testing.T) {
 			pool := fixture(t)
@@ -330,8 +331,8 @@ func TestMigration20To21PreservesDataAndRevisions(t *testing.T) {
 	if err := ensureFixture(ctx, pool, nil); err != nil {
 		t.Fatalf("v20 -> v24 migration failed: %v", err)
 	}
-	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "25" {
-		t.Fatal("expected migrated schema version 25")
+	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "26" {
+		t.Fatal("expected migrated schema version 26")
 	}
 	if beforePatients != readString(t, pool, "SELECT jsonb_agg(to_jsonb(p) ORDER BY id)::text FROM patients p") ||
 		beforeEncounters != readString(t, pool, "SELECT jsonb_agg(to_jsonb(e) ORDER BY id)::text FROM clinical_encounters e") ||
@@ -411,8 +412,8 @@ func TestMigration21To22PreservesClinicalDataAndTemplates(t *testing.T) {
 	if err := ensureFixture(ctx, pool, nil); err != nil {
 		t.Fatalf("v21 -> v24 migration failed: %v", err)
 	}
-	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "25" {
-		t.Fatal("expected migrated schema version 25")
+	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "26" {
+		t.Fatal("expected migrated schema version 26")
 	}
 	if beforePatients != readString(t, pool, "SELECT jsonb_agg(to_jsonb(p) ORDER BY id)::text FROM patients p") ||
 		beforeEncounters != readString(t, pool, "SELECT jsonb_agg(to_jsonb(e) ORDER BY id)::text FROM clinical_encounters e") ||
@@ -476,8 +477,8 @@ func TestMigration22To23PreservesDataAndAddsGoogleMeet(t *testing.T) {
 	if err := ensureFixture(ctx, pool, nil); err != nil {
 		t.Fatalf("v22 -> v24 migration failed: %v", err)
 	}
-	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "25" {
-		t.Fatal("expected migrated schema version 25")
+	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "26" {
+		t.Fatal("expected migrated schema version 26")
 	}
 	if beforePatients != readString(t, pool, "SELECT jsonb_agg(to_jsonb(p) ORDER BY id)::text FROM patients p") {
 		t.Fatal("v22 -> v23 migration modified existing clinical rows")
@@ -547,8 +548,8 @@ func TestMigration23To24PreservesStaffAndAddsSpecialties(t *testing.T) {
 	if err := ensureFixture(ctx, pool, nil); err != nil {
 		t.Fatalf("v23 -> v24 migration failed: %v", err)
 	}
-	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "25" {
-		t.Fatal("expected migrated schema version 25")
+	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "26" {
+		t.Fatal("expected migrated schema version 26")
 	}
 	if beforeStaff != readString(t, pool, "SELECT jsonb_agg(to_jsonb(s) ORDER BY id)::text FROM staff_access s") {
 		t.Fatal("v23 -> v24 migration modified existing staff_access rows")
@@ -608,14 +609,77 @@ func TestMigration24To25PreservesBookingsAndEnablesOverbookings(t *testing.T) {
 	if err := ensureFixture(ctx, pool, nil); err != nil {
 		t.Fatalf("v24 -> v25 migration failed: %v", err)
 	}
-	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "25" {
-		t.Fatal("expected migrated schema version 25")
+	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "26" {
+		t.Fatal("expected migrated schema version 26")
 	}
 	if beforePatients != readString(t, pool, "SELECT jsonb_agg(to_jsonb(p) ORDER BY id)::text FROM patients p") {
 		t.Fatal("v24 -> v25 migration modified existing clinical rows")
 	}
 	if readString(t, pool, "SELECT column_default FROM information_schema.columns WHERE table_schema='public' AND table_name='bookings' AND column_name='is_overbooking'") != "false" {
 		t.Fatal("expected bookings.is_overbooking default false")
+	}
+	if err := ensureFixture(ctx, pool, nil); err != nil {
+		t.Fatalf("post-migration restart failed: %v", err)
+	}
+}
+
+func TestMigration25To26PreservesEncountersAndAllowsLongDiagnosis(t *testing.T) {
+	pool := fixture(t)
+	ctx := t.Context()
+	var major int
+	if err := pool.QueryRowContext(ctx, "SELECT current_setting('server_version_num')::integer / 10000").Scan(&major); err != nil {
+		t.Fatal(err)
+	}
+	v25Catalog, err := catalogForVersionMajor(v25Version, major)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v25Checksum, err := schemaChecksumForVersion(v25Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path = public, pg_catalog"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{Schema, migration021, migration022, migration023, migration024, migration025} {
+		if _, err = tx.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO public.clinic_entitlement_epoch(id,generation) VALUES(1,0)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO public.app_schema_state(id,backend,baseline_version,sql_sha256,catalog_sha256) VALUES(1,$1,$2,$3,$4)", Backend, v25Version, v25Checksum, v25Catalog); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	clinicalFixture(t, pool)
+	beforeEncounters := readString(t, pool, "SELECT jsonb_agg(to_jsonb(e) ORDER BY id)::text FROM clinical_encounters e")
+
+	if err := ensureFixture(ctx, pool, nil); err != nil {
+		t.Fatalf("v25 -> v26 migration failed: %v", err)
+	}
+	if readString(t, pool, "SELECT baseline_version::text FROM app_schema_state WHERE id=1") != "26" {
+		t.Fatal("expected migrated schema version 26")
+	}
+	if beforeEncounters != readString(t, pool, "SELECT jsonb_agg(to_jsonb(e) ORDER BY id)::text FROM clinical_encounters e") {
+		t.Fatal("v25 -> v26 migration modified existing encounter rows")
+	}
+	if readString(t, pool, "SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='clinical_encounters' AND column_name='primary_diagnosis_description'") != "text" {
+		t.Fatal("expected clinical_encounters.primary_diagnosis_description to be text")
+	}
+	longDiagnosis := strings.Repeat("Evaluación clínica pediátrica detallada. ", 20)
+	if _, err := pool.ExecContext(ctx, "SELECT set_config('doctorchart.revision_actor','m1-owner',false); UPDATE clinical_encounters SET primary_diagnosis_description=$1,version=version+1 WHERE id=1;", longDiagnosis); err != nil {
+		t.Fatalf("expected long primary_diagnosis_description (>255 chars) to succeed after v26: %v", err)
+	}
+	if readString(t, pool, "SELECT primary_diagnosis_description FROM clinical_encounters WHERE id=1") != longDiagnosis {
+		t.Fatal("long primary_diagnosis_description was not stored intact")
 	}
 	if err := ensureFixture(ctx, pool, nil); err != nil {
 		t.Fatalf("post-migration restart failed: %v", err)

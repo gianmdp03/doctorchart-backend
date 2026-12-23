@@ -3,6 +3,7 @@ package wizard
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/syntah/doctorchart-backend-go/internal/api"
@@ -117,5 +118,57 @@ func TestPhoneUpdatePreservesLegacyValuesAndNormalizesEdits(t *testing.T) {
 	var invalid *api.Error
 	if !errors.As(err, &invalid) || len(invalid.Errors) != 1 || invalid.Errors[0].Code != "INVALID_PHONE" {
 		t.Fatalf("expected INVALID_PHONE on changed number, got %v", err)
+	}
+}
+
+func TestLongEncounterDiagnosisProjectsIntactAndLongPersonalFieldsValidate(t *testing.T) {
+	validator, err := NewValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	longDiagnosis := strings.Repeat("Evaluación pediátrica extensa con antecedentes y conducta. ", 10)
+	encounterForm := map[string]any{
+		"categories": []any{
+			map[string]any{
+				"key":     "evaluation",
+				"title":   "Evaluación",
+				"enabled": true,
+				"fields": []any{
+					map[string]any{"key": "diagnosis", "label": "Evaluación / diagnóstico", "type": "TEXTAREA", "required": false},
+				},
+			},
+		},
+	}
+	eval, err := validator.Evaluate(encounterForm, map[string]any{"diagnosis": longDiagnosis}, nil)
+	if err != nil {
+		t.Fatalf("expected long encounter diagnosis (>255 chars) to pass validation, got %v", err)
+	}
+	if eval.Projections["encounter.primaryDiagnosisDescription"] != longDiagnosis {
+		t.Fatalf("expected full diagnosis projection, got %#v", eval.Projections["encounter.primaryDiagnosisDescription"])
+	}
+
+	values := map[string]any{
+		"sys_firstName": strings.Repeat("a", 256),
+		"sys_lastName":  "Pérez",
+		"sys_dni":       "12345678",
+		"sys_dob":       "2000-01-01",
+		"sys_sex":       "FEMALE",
+	}
+	_, err = validator.Evaluate(minimalPatientForm(), values, map[string]any{"referenceDate": "2026-10-09"})
+	var invalid *api.Error
+	if !errors.As(err, &invalid) || len(invalid.Errors) != 1 || invalid.Errors[0].Code != "OUT_OF_RANGE" || invalid.Errors[0].Path != "/values/sys_firstName" {
+		t.Fatalf("expected OUT_OF_RANGE on oversized sys_firstName, got %#v", err)
+	}
+
+	combinedValues := map[string]any{
+		"sys_firstName": strings.Repeat("a", 150),
+		"sys_lastName":  strings.Repeat("b", 150),
+		"sys_dni":       "12345678",
+		"sys_dob":       "2000-01-01",
+		"sys_sex":       "FEMALE",
+	}
+	_, err = validator.Evaluate(minimalPatientForm(), combinedValues, map[string]any{"referenceDate": "2026-10-09"})
+	if !errors.As(err, &invalid) || len(invalid.Errors) != 1 || invalid.Errors[0].Code != "OUT_OF_RANGE" || invalid.Errors[0].Path != "/values/sys_lastName" {
+		t.Fatalf("expected OUT_OF_RANGE on combined full_name > 255, got %#v", err)
 	}
 }
